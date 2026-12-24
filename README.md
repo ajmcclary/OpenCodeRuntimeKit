@@ -42,7 +42,8 @@ host hands it.
 - `OpenCodeRawEventEnvelope`, `OpenCodeEnvelopeAccounting` — sequences and classifies
   every raw frame as normalized, suppressed with a reason, opaque-unknown, or invalid.
 - `OpenCodePartialToolInputAssembler` — merges `tool_call`/`tool_call_update` fragments
-  per session and call, finalizes each call once, and bounds memory.
+  per session and call, finalizes each call once, and bounds the number of open calls. See
+  [Assembling fragmented tool input](#assembling-fragmented-tool-input).
 - `OpenCodeJSONNumberPolicy` — the single rule for untrusted wire numbers. Anything that
   is not exact becomes `nil` (unknown) and is never truncated, clamped, or set to zero.
 - `OpenCodeIncrementalSHA256` — resumable SHA-256 whose in-progress state is `Codable`.
@@ -133,6 +134,48 @@ print(OpenCodeJSONNumberPolicy.boundedUsageCount(NSNumber(value: 42)) as Any)   
 print(OpenCodeSecretRedactor.redactValues(in: ["OPENCODE_SERVER_PASSWORD": password]))
 // ["OPENCODE_SERVER_PASSWORD": "«redacted»"]
 ```
+
+### Assembling fragmented tool input
+
+Decode each `tool_call` or `tool_call_update` yourself and pass its fields in arrival order.
+Calls are keyed by session *and* tool call ID, so sessions can share an ID safely.
+
+```swift
+import OpenCodeRuntimeKit
+
+typealias Assembler = OpenCodePartialToolInputAssembler
+var assembler = Assembler()
+let a = Assembler.Key(sessionID: "ses_a", toolCallID: "call_1")
+let b = Assembler.Key(sessionID: "ses_b", toolCallID: "call_1")    // same call ID
+
+@MainActor
+func feed(_ key: Assembler.Key, tool: String? = nil, input: [String: Any]? = nil,
+          text: String? = nil, status: String) {
+    switch assembler.ingestClassified(key: key, toolName: tool, rawInput: input,
+                                      textFragment: text, status: status) {
+    case .accumulated:       print(key.sessionID, "open")
+    case .terminal(let call):
+        print(key.sessionID, call.mergedInputJSON ?? "-", call.appendedText)
+    case .duplicateTerminal: print(key.sessionID, "duplicate, ignored")
+    case .lateUpdate:        print(key.sessionID, "late, ignored")
+    }
+}
+
+feed(a, tool: "bash", input: ["command": "ls"], text: "a1 ", status: "pending")  // ses_a open
+feed(b, tool: "edit", input: ["path": "/b"], text: "b1 ", status: "pending")     // ses_b open
+feed(a, input: ["command": "pwd"], text: "a2", status: "completed")
+// ses_a {"command":"pwd"} a1 a2
+feed(a, text: "a3", status: "in_progress")                             // ses_a late, ignored
+feed(b, text: "b2", status: "completed")                               // ses_b {"path":"/b"} b1 b2
+
+let metrics = assembler.metrics
+print(metrics.finalized, metrics.lateUpdates, metrics.conflicts, metrics.openCalls)  // 2 1 1 0
+```
+
+When a turn or process ends, call `expireSession(_:)` or `expireAll()`. Also collect
+`drainEvictedCalls()`, which returns calls dropped by the open-call cap (64 by default).
+Calls from any of these have `isIncomplete == true`; show them as incomplete rather than as
+the tool's final input.
 
 ## Requirements
 
