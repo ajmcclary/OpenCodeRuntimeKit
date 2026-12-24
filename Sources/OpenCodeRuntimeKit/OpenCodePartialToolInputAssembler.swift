@@ -91,7 +91,14 @@ public struct OpenCodePartialToolInputAssembler: Sendable {
 
 	public private(set) var metrics = Metrics()
 	private var openCalls: [Key: OpenCall] = [:]
+	/// Keys of recently finalized calls, used to reject late frames. Bounded: see
+	/// `rememberFinalized(_:)`.
 	private var finalizedKeys: Set<Key> = []
+	/// The same keys as a ring buffer in finalization order; once full,
+	/// `oldestFinalizedIndex` is the next slot to replace.
+	private var finalizedOrder: [Key] = []
+	private var oldestFinalizedIndex = 0
+	private static let minimumFinalizedKeyLimit = 4096
 	private var touchCounter: UInt64 = 0
 	private let maxOpenCalls: Int
 	/// Calls expired by the capacity bound, pending pickup via `drainEvictedCalls()`.
@@ -107,6 +114,10 @@ public struct OpenCodePartialToolInputAssembler: Sendable {
 	/// to suppress duplicate-terminal and late-after-terminal frames (counted, never
 	/// re-emitted downstream); the optional-returning `ingest` keeps the simpler API
 	/// for fixtures.
+	///
+	/// Late frames are recognized for the most recently finalized calls: the last 4096 across
+	/// all sessions, or `maxOpenCalls` if that is larger. A frame for an older call is treated
+	/// as the start of a new call.
 	public enum IngestOutcome {
 		case accumulated
 		case terminal(AssembledCall)
@@ -205,7 +216,7 @@ public struct OpenCodePartialToolInputAssembler: Sendable {
 			}
 			return nil
 		}
-		finalizedKeys.insert(key)
+		rememberFinalized(key)
 		metrics.finalized += 1
 		metrics.openCalls = openCalls.count
 		if state == .expired {
@@ -220,6 +231,20 @@ public struct OpenCodePartialToolInputAssembler: Sendable {
 			updateCount: call.updateCount,
 			terminalState: state
 		)
+	}
+
+	/// Remembers a finalized key, forgetting the oldest one when the limit is reached. The
+	/// limit is never below `maxOpenCalls`, so `expireAll()` cannot forget part of its own batch.
+	private mutating func rememberFinalized(_ key: Key) {
+		finalizedKeys.insert(key)
+		let limit = max(Self.minimumFinalizedKeyLimit, maxOpenCalls)
+		guard finalizedOrder.count >= limit else {
+			finalizedOrder.append(key)
+			return
+		}
+		finalizedKeys.remove(finalizedOrder[oldestFinalizedIndex])
+		finalizedOrder[oldestFinalizedIndex] = key
+		oldestFinalizedIndex = (oldestFinalizedIndex + 1) % limit
 	}
 
 	/// Expires every open call (turn end, cancellation, process exit). Each expired call
