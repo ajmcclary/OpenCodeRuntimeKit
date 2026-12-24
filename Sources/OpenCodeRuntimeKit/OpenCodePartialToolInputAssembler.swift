@@ -21,15 +21,15 @@ import Foundation
 /// the connection.
 ///
 /// The cap covers open calls only. The size of a single call's input is not limited, evicted
-/// calls are held until ``drainEvictedCalls()``, and the key of every finalized call is
-/// remembered for the life of the value so that late frames can be recognized. Use a new
-/// assembler when the connection or process it follows is replaced.
+/// calls are held until ``drainEvictedCalls()``, and keys of finalized calls are retained so
+/// that late frames can be recognized. Use a new assembler when the connection or process it
+/// follows is replaced.
 public struct OpenCodePartialToolInputAssembler: Sendable {
 	/// Identifies one tool call. Both parts must match exactly, so two sessions that use the
 	/// same tool call ID assemble, finalize, and expire independently.
 	///
-	/// A key is single-use within one assembler: once finalized, further frames for it are
-	/// reported as duplicate or late and never start a new call.
+	/// Do not reuse a key for another call in the same assembler. Frames for a finalized key
+	/// are reported as duplicate or late for as long as the assembler retains that key.
 	public struct Key: Hashable, Sendable {
 		/// The provider's session ID, compared verbatim.
 		public let sessionID: String
@@ -295,8 +295,8 @@ public struct OpenCodePartialToolInputAssembler: Sendable {
 	///   - state: The state to record. Pass ``TerminalState/expired`` if the input may be
 	///     incomplete.
 	/// - Returns: The assembled call, or nil if the key is not open. Nil for an already
-	///   finalized key adds to ``Metrics/duplicateTerminals``; nil for a key that was never
-	///   seen changes nothing, and that key can still be opened later.
+	///   finalized key adds to ``Metrics/duplicateTerminals``; nil for a key the
+	///   assembler does not recognize changes nothing, and that key can still be opened later.
 	public mutating func finalize(key: Key, state: TerminalState) -> AssembledCall? {
 		guard let call = openCalls.removeValue(forKey: key) else {
 			if finalizedKeys.contains(key) {
